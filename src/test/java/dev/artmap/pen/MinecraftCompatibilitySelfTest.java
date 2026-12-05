@@ -76,7 +76,7 @@ public final class MinecraftCompatibilitySelfTest {
         if (config.displayCanvas || !fullArea.available())
             throw new AssertionError("Dependent controls must follow the pending canvas option");
         source.requestSet(PenConfig.InputMode.WINDOWS_INK);
-        if (fullArea.available() || pressure.available() || config.inputMode != PenConfig.InputMode.WINTAB)
+        if (fullArea.available() || pressure.available() || config.inputMode != PenConfig.InputMode.AUTO)
             throw new AssertionError("Only applicable WinTab options should be editable");
         source.forgetPendingValue();
         if (!fullArea.available() || !pressure.available())
@@ -105,6 +105,11 @@ public final class MinecraftCompatibilitySelfTest {
             throw new AssertionError("The display setting must preserve existing calibration");
 
         var gson = new Gson();
+        for (var mode : List.of(PenConfig.InputMode.WINTAB, PenConfig.InputMode.WINDOWS_INK)) {
+            var oldConfig = gson.fromJson("{\"inputMode\":\"" + mode.name() + "\"}", PenConfig.class);
+            if (oldConfig.effectiveInputMode() != mode.on(Platform.get()))
+                throw new AssertionError("Preserve recorded manual input source " + mode);
+        }
         var restored = gson.fromJson(gson.toJson(config), PenConfig.class);
         if (!restored.displayCanvas || restored.hintLocation != PenConfig.HintLocation.HOTBAR
                 || restored.showTrail || restored.trailColor != 0xeda94c

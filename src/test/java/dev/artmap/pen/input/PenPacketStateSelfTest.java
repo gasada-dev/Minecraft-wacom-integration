@@ -51,6 +51,7 @@ public final class PenPacketStateSelfTest {
         testRenderDrain();
         testTabletArea();
         testWindowInput();
+        testAutoSelection();
         System.out.println("PenPacketStateSelfTest: OK");
     }
 
@@ -74,6 +75,46 @@ public final class PenPacketStateSelfTest {
             require(!pen.poll(1, 1, trace::add).tappedDuringPoll(), "The next game tick consumes the tap only once");
         }
         require(driver.closed == 1, "Close the opened context");
+    }
+
+    private static void testAutoSelection() {
+        var tabDriver = new DisplayDriver();
+        var inkDriver = new DisplayDriver();
+        for (var winner : AutoPen.Source.values()) {
+            try (var auto = new AutoPen(() -> penFor(tabDriver), () -> penFor(inkDriver))) {
+                tabDriver.sent = inkDriver.sent = true;
+                require(auto.open(true) && auto.isOpenFor(true) && auto.selected() == null,
+                        "A new session waits for either source, including after switching tablets");
+                require(auto.poll(1, 1, null) == null && auto.selected() == null,
+                        "Two silent open sources do not select a tablet");
+                inkDriver.sent = false;
+                tabDriver.sent = winner != AutoPen.Source.WINTAB;
+                var trace = new ArrayList<PenInput.Sample>();
+                auto.preview(1, 1, packet -> {
+                    require(auto.selected() == winner, "Select coordinate rules before rendering");
+                    trace.add(packet);
+                });
+                require(trace.size() == 4 && auto.totalPackets() == 4, "Forward only the winning stream");
+                require(auto.poll(1, 1, null).tappedDuringPoll()
+                        && !auto.poll(1, 1, null).tappedDuringPoll(), "Deliver the initial short tap once");
+                require(auto.fullAreaAccepted() == (winner == AutoPen.Source.WINTAB),
+                        "Use full area only with WinTab");
+            }
+        }
+        require(tabDriver.closed == 2 && inkDriver.closed == 2, "Close both candidates each session");
+        java.util.function.Supplier<PenInput> missing = () -> { throw new UnsatisfiedLinkError("missing"); };
+        for (var winner : AutoPen.Source.values()) {
+            java.util.function.Supplier<PenInput> available = () -> penFor(new DisplayDriver());
+            try (var auto = new AutoPen(winner == AutoPen.Source.WINTAB ? available : missing,
+                    winner == AutoPen.Source.WINDOWS_INK ? available : missing)) {
+                require(auto.open(false) && auto.poll(1, 1, null).tappedDuringPoll()
+                        && auto.selected() == winner, "Use a single available source");
+            }
+        }
+        try (var auto = new AutoPen(missing, missing)) {
+            require(!auto.open(false) && auto.error().contains("WinTab:") && auto.error().contains("Windows Ink:"),
+                    "Report both open errors");
+        }
     }
 
     private static void testTabletArea() {

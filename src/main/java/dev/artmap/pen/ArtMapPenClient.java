@@ -1,6 +1,7 @@
 package dev.artmap.pen;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import dev.artmap.pen.input.AutoPen;
 import dev.artmap.pen.input.PenInput;
 import dev.artmap.pen.input.SdlPen;
 import dev.artmap.pen.input.WintabPen;
@@ -130,6 +131,7 @@ public final class ArtMapPenClient implements ClientModInitializer {
         if (currentLevel != mc.level) {
             hints.clear();
             if (painting) stop(mc, "world_changed");
+            else if (nextCorner != 0) stopPen(mc);
             currentLevel = mc.level;
             currentWorld = worldKey(mc);
             nextCorner = 0;
@@ -145,7 +147,10 @@ public final class ArtMapPenClient implements ClientModInitializer {
             config.save();
             hint(mc, "flip_y", onOff(config.flipY));
         }
-        if (!painting) return;
+        if (!painting) {
+            if (nextCorner != 0) pollCalibration(mc);
+            return;
+        }
         if (mc.player == null || mc.level == null || calibration == null) {
             stop(mc, "missing_canvas");
             return;
@@ -223,7 +228,8 @@ public final class ArtMapPenClient implements ClientModInitializer {
     }
 
     private Point locate(CanvasViewport view, double x, double y) {
-        boolean wintab = config.effectiveInputMode() == PenConfig.InputMode.WINTAB;
+        boolean wintab = activeInputMode == PenConfig.InputMode.WINTAB
+                || pen instanceof AutoPen auto && auto.selected() == AutoPen.Source.WINTAB;
         double u = wintab && config.flipX ? 1.0 - x : x;
         double v = wintab && config.flipY ? 1.0 - y : y;
         return view == null ? new Point(u, v) : view.locate(u, v);
@@ -300,9 +306,14 @@ public final class ArtMapPenClient implements ClientModInitializer {
             return;
         }
         if (painting) stopPen(mc);
-        if (nextCorner == 0) measuredEye = mc.player.getEyePosition();
+        if (nextCorner == 0) {
+            measuredEye = mc.player.getEyePosition();
+            newInputSession();
+            if (config.effectiveInputMode() == PenConfig.InputMode.AUTO) prepareInput(mc);
+        }
         if (!atViewpoint(mc, measuredEye)) {
             nextCorner = 0;
+            stopPen(mc);
             hint(mc, "calibration_moved", keyName(calibrate));
             return;
         }
@@ -313,6 +324,7 @@ public final class ArtMapPenClient implements ClientModInitializer {
             return;
         }
         nextCorner = 0;
+        stopPen(mc);
         try {
             calibration = CanvasAim.fromCorners(measured);
         } catch (IllegalArgumentException ex) {
@@ -356,25 +368,56 @@ public final class ArtMapPenClient implements ClientModInitializer {
                 <= config.maxEyeMovementBlocks * config.maxEyeMovementBlocks;
     }
 
+    private void pollCalibration(Minecraft mc) {
+        if (!(pen instanceof AutoPen)) return;
+        if (mc.gui.screen() != null || !mc.isWindowActive() || (pen.isOpen() && !pen.isMinecraftFocused())
+                || config.effectiveInputMode() != activeInputMode) {
+            pen.close();
+            return;
+        }
+        try {
+            if (!pen.isOpen() && (!pen.error().isEmpty() || !pen.open(false))) return;
+            lastSample = pen.poll(config.tipButtonMask, config.pressureThreshold, null);
+        } catch (RuntimeException | LinkageError failure) {
+            LOGGER.warn("Pen polling during calibration failed", failure);
+            newInputSession();
+        }
+    }
+
     private boolean requestsFullArea() {
-        return config.effectiveInputMode() == PenConfig.InputMode.WINTAB && config.displayCanvas && config.fullTabletArea;
+        return config.effectiveInputMode().usesWinTabSettings() && config.displayCanvas && config.fullTabletArea;
     }
 
     private boolean inputReady() {
         return pen != null && activeInputMode == config.effectiveInputMode() && pen.isOpenFor(requestsFullArea());
     }
 
-    private boolean openPen(Minecraft mc) {
+    private void newInputSession() {
+        if (pen != null) pen.close();
+        pen = null;
+        lastSample = null;
+    }
+
+    private SdlPen sdlPen(Minecraft mc) {
+        return new SdlPen(mc.getWindow().handle(),
+                () -> mc.mouseHandler.isMouseGrabbed() && mc.gui.screen() == null);
+    }
+
+    private void prepareInput(Minecraft mc) {
         PenConfig.InputMode mode = config.effectiveInputMode();
         if (pen == null || activeInputMode != mode) {
             if (pen != null) pen.close();
             pen = switch (mode) {
+                case AUTO -> new AutoPen(WintabPen::new, () -> sdlPen(mc));
                 case WINTAB -> new WintabPen();
-                case WINDOWS_INK, MACOS -> new SdlPen(mc.getWindow().handle(),
-                        () -> mc.mouseHandler.isMouseGrabbed() && mc.gui.screen() == null);
+                case WINDOWS_INK, MACOS -> sdlPen(mc);
             };
             activeInputMode = mode;
         }
+    }
+
+    private boolean openPen(Minecraft mc) {
+        prepareInput(mc);
         if (!pen.open(requestsFullArea())) return false;
         lastSample = null;
         ticksWithNoPackets = 0;
@@ -416,6 +459,7 @@ public final class ArtMapPenClient implements ClientModInitializer {
             return;
         }
         try {
+            newInputSession();
             if (!openPen(mc)) {
                 hint(mc, "input_open_failed", inputName(), pen.error());
                 return;
@@ -445,6 +489,11 @@ public final class ArtMapPenClient implements ClientModInitializer {
     }
 
     private void showStatus(Minecraft mc) {
+        if (config.effectiveInputMode() == PenConfig.InputMode.AUTO && pen instanceof AutoPen auto
+                && !auto.isOpen() && !auto.error().isEmpty()) {
+            hint(mc, "input_open_failed", Component.translatable("artmap_pen.config.action.auto"), auto.error());
+            return;
+        }
         Component coords = lastSample == null ? hintText("awaiting_pen") : Component.literal(String.format(Locale.ROOT,
                 "x=%.3f  y=%.3f  pressure=%d  buttons=0x%X  tip=%s",
                 lastSample.x(), lastSample.y(), lastSample.pressure(),
@@ -459,11 +508,16 @@ public final class ArtMapPenClient implements ClientModInitializer {
                 keyName(drawKey(mc)), inputName(), area, packets, coords);
     }
 
-    private String inputName() {
+    private Component inputName() {
         return switch (config.effectiveInputMode()) {
-            case WINTAB -> "WinTab";
-            case WINDOWS_INK -> "Windows Ink";
-            case MACOS -> "macOS (Cocoa)";
+            case AUTO -> {
+                var source = pen instanceof AutoPen auto ? auto.selected() : null;
+                yield hintText("auto_source", source == null ? hintText("waiting_for_pen")
+                        : Component.literal(source == AutoPen.Source.WINTAB ? "WinTab" : "Windows Ink"));
+            }
+            case WINTAB -> Component.literal("WinTab");
+            case WINDOWS_INK -> Component.literal("Windows Ink");
+            case MACOS -> Component.literal("macOS (Cocoa)");
         };
     }
 

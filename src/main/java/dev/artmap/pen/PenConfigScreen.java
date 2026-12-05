@@ -48,7 +48,7 @@ final class PenConfigScreen {
     static YetAnotherConfigLib build(PenConfig config, Platform platform, List<KeyMapping> keyMappings) {
         boolean mac = platform == Platform.MACOSX;
         List<PenConfig.InputMode> modes = mac ? List.of(PenConfig.InputMode.MACOS)
-                : List.of(PenConfig.InputMode.WINTAB, PenConfig.InputMode.WINDOWS_INK);
+                : List.of(PenConfig.InputMode.AUTO, PenConfig.InputMode.WINTAB, PenConfig.InputMode.WINDOWS_INK);
         var input = Option.<PenConfig.InputMode>createBuilder()
                 .name(text("input_mode"))
                 .description(mode -> OptionDescription.of(text("input_mode." + enumKey(mode))))
@@ -85,7 +85,7 @@ final class PenConfigScreen {
         var fullArea = toggle("full_tablet_area", DEFAULTS.fullTabletArea,
                 () -> config.fullTabletArea, value -> config.fullTabletArea = value);
         Runnable updateFullArea = () -> fullArea.setAvailable(
-                input.pendingValue() == PenConfig.InputMode.WINTAB && canvas.pendingValue());
+                input.pendingValue().usesWinTabSettings() && canvas.pendingValue());
         input.addEventListener((option, event) -> updateFullArea.run());
         canvas.addEventListener((option, event) -> updateFullArea.run());
         updateFullArea.run();
@@ -197,7 +197,7 @@ final class PenConfigScreen {
                 integer("tip_mask", DEFAULTS.tipButtonMask, 0,
                         () -> config.tipButtonMask, value -> config.tipButtonMask = value));
         Runnable updateWinTab = () -> {
-            boolean enabled = input.pendingValue() == PenConfig.InputMode.WINTAB;
+            boolean enabled = input.pendingValue().usesWinTabSettings();
             wintabOptions.forEach(option -> option.setAvailable(enabled));
         };
         input.addEventListener((option, event) -> updateWinTab.run());

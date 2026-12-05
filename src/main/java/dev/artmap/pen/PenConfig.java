@@ -32,7 +32,7 @@ public final class PenConfig {
     public int trailOutlineColor = 0x144451;
     public double trailSeconds = DEFAULT_TRAIL_SECONDS;
     public boolean fullTabletArea = true;
-    public InputMode inputMode = InputMode.WINTAB;
+    public InputMode inputMode = InputMode.AUTO;
     public HintLocation hintLocation = HintLocation.CHAT;
     public int sideButton1Mask = 2;
     public int sideButton2Mask = 4;
@@ -44,7 +44,9 @@ public final class PenConfig {
     public enum DrawButton { RIGHT, LEFT }
     public enum SideAction { NONE, LEFT_CLICK, RIGHT_CLICK }
     public enum InputMode {
-        WINTAB, WINDOWS_INK, MACOS;
+        AUTO, WINTAB, WINDOWS_INK, MACOS;
+
+        boolean usesWinTabSettings() { return this == WINTAB || this == AUTO; }
 
         InputMode on(Platform platform) {
             if (platform == Platform.MACOSX) return MACOS;
@@ -73,7 +75,7 @@ public final class PenConfig {
             if (Files.isRegularFile(file)) {
                 PenConfig c = GSON.fromJson(Files.readString(file, StandardCharsets.UTF_8), PenConfig.class);
                 if (c != null) {
-                    if (c.inputMode == null) c.inputMode = InputMode.WINTAB;
+                    if (c.inputMode == null) c.inputMode = InputMode.AUTO;
                     c.trailColor &= 0xffffff;
                     c.trailOutlineColor &= 0xffffff;
                     c.trailSeconds = Double.isFinite(c.trailSeconds)
