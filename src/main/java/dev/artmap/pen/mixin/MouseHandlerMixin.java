@@ -25,6 +25,6 @@ public abstract class MouseHandlerMixin {
             at = @At("HEAD"), cancellable = true)
     private void artmap_pen$cancelMouseButtons(long handle, MouseButtonInfo buttonInfo,
                                               int action, CallbackInfo ci) {
-        if (ArtMapPenClient.captureMouse()) ci.cancel();
+        if (ArtMapPenClient.captureMouseButton(buttonInfo.button())) ci.cancel();
     }
 }

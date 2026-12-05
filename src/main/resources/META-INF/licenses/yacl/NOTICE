@@ -1,0 +1,14 @@
+ArtMap Pen Absolute uses YetAnotherConfigLib by isXander and contributors.
+It bundles the unmodified Fabric release ${yaclVersion} under the GNU Lesser
+General Public License, version 3 or later. See COPYING and COPYING.LESSER
+for the license terms. ArtMap Pen Absolute is distributed under its MIT license.
+
+YACL is a separate mod loaded by Fabric and can be replaced by installing an
+interface-compatible YACL JAR in the mods directory. Reverse engineering to debug
+modifications to YACL is permitted under the terms of the LGPL.
+
+Source archive for the bundled release
+https://maven.isxander.dev/releases/dev/isxander/yet-another-config-lib/${yaclVersion}/yet-another-config-lib-${yaclVersion}-sources.jar
+
+Upstream repository snapshot with build scripts
+https://github.com/isXander/YetAnotherConfigLib/tree/84628d403a72afca148b439d64249e20a72bef34

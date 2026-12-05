@@ -50,7 +50,25 @@ public final class CanvasAimSelfTest {
             aim.aim(Double.NaN, 0);
             throw new AssertionError("NaN must be rejected");
         } catch (IllegalArgumentException expected) { }
+        testViewport();
         System.out.println("CanvasAimSelfTest: OK");
+    }
+
+    private static void testViewport() {
+        for (int[] dimensions : new int[][] {{1920, 1080}, {480, 270}, {320, 240}, {600, 900}}) {
+            var view = CanvasViewport.fit(dimensions[0], dimensions[1]);
+            for (double fraction : new double[] {0.01, 0.25, 0.5, 0.75, 0.99}) {
+                var point = view.locate((view.left() + view.size() * fraction) / view.width(),
+                        (view.top() + view.size() * fraction) / view.height());
+                if (point == null) throw new AssertionError("Point inside the display canvas was rejected");
+                check((float) point.u(), (float) fraction);
+                check((float) point.v(), (float) fraction);
+                check(view.screenX(point), (float) (view.left() + view.size() * fraction));
+                check(view.screenY(point), (float) (view.top() + view.size() * fraction));
+            }
+            if (view.locate(0.5, 0.98) != null || view.locate(-0.01, 0.5) != null)
+                throw new AssertionError("Input in the hotbar or beyond the screen must stay outside the canvas");
+        }
     }
 
     private static CanvasAim.Angle angle(double x, double y, double z, double offset) {

@@ -13,8 +13,8 @@ Push в main, pull request или Run workflow запускает сборку �
 именами заменяются при повторном прогоне. Workflow не публикует черновик автоматически.
 
 ```powershell
-git tag v0.2.0-alpha.1
-git push origin v0.2.0-alpha.1
+git tag v0.3.2
+git push origin v0.3.2
 ```
 
 После ручной проверки из TESTING.md владелец может опубликовать подготовленный

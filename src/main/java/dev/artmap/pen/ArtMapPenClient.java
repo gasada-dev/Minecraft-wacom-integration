@@ -1,84 +1,115 @@
 package dev.artmap.pen;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import dev.artmap.pen.input.PenInput;
+import dev.artmap.pen.input.SdlPen;
 import dev.artmap.pen.input.WintabPen;
 import dev.artmap.pen.math.CanvasAim;
+import dev.artmap.pen.math.CanvasViewport;
+import dev.artmap.pen.math.CanvasViewport.Point;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.List;
 import java.util.Locale;
 
 /**
  * Fabric client-only, no custom packets. ArtMap gets regular player look + item-use actions.
- * F6: sample four canvas corners with the ordinary mouse. F8: enable/disable pen.
+ * F6: sample four canvas corners with the ordinary mouse. F7: display canvas. F8: pen mode.
  * F9: pen debugging. F10: Y flip. No auto-painting on entering the mode.
  */
 public final class ArtMapPenClient implements ClientModInitializer {
     public static final Logger LOGGER = LoggerFactory.getLogger("ArtMapPen");
 
     private static final String[] CORNERS = {
-            "левый верхний", "правый верхний", "правый нижний", "левый нижний"
+            "top_left", "top_right", "bottom_right", "bottom_left"
     };
     private PenConfig config;
-    private WintabPen pen;
-    private boolean penAvailable = false;
-    private CanvasAim.Angle[] measured = new CanvasAim.Angle[4];
+    private PenInput pen;
+    private PenConfig.InputMode activeInputMode;
+    private final CanvasAim.Angle[] measured = new CanvasAim.Angle[4];
+    private Vec3 measuredEye;
     private CanvasAim calibration;
     private Vec3 referenceEye;
-    private ClientLevel calibratedLevel;
+    private ClientLevel currentLevel;
+    private String currentWorld;
     private int nextCorner = 0;
     private boolean painting;
     private boolean pressedByPen;
     private boolean side1PreviouslyDown;
     private boolean side2PreviouslyDown;
     private int ticksWithNoPackets;
-    private WintabPen.Sample lastSample;
+    private PenInput.Sample lastSample;
+    private final DisplayCanvasHud display = new DisplayCanvasHud();
+    private final PenHints hints = new PenHints();
 
     private KeyMapping toggle;
+    private KeyMapping toggleDisplay;
     private KeyMapping calibrate;
     private KeyMapping status;
     private KeyMapping flipY;
 
     private static ArtMapPenClient INSTANCE;
 
+    static PenConfig config() {
+        return INSTANCE.config;
+    }
+
+    static List<KeyMapping> keyMappings() {
+        return List.of(INSTANCE.calibrate, INSTANCE.toggleDisplay, INSTANCE.toggle, INSTANCE.status, INSTANCE.flipY);
+    }
+
     @Override
     public void onInitializeClient() {
         INSTANCE = this;
         config = PenConfig.load();
-        try {
-            pen = new WintabPen();
-            penAvailable = true;
-        } catch (Throwable ex) {
-            LOGGER.warn("Wintab unavailable (only Windows with installed Wacom driver is supported)", ex);
-        }
         KeyMapping.Category category = KeyMapping.Category.register(
                 Identifier.fromNamespaceAndPath("artmap_pen", "controls"));
         calibrate = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.artmap_pen.calibrate", InputConstants.Type.KEYBOARD, InputConstants.KEY_F6, category));
+        toggleDisplay = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.artmap_pen.toggle_display", InputConstants.Type.KEYBOARD, InputConstants.KEY_F7, category));
         toggle = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.artmap_pen.toggle", InputConstants.Type.KEYBOARD, InputConstants.KEY_F8, category));
         status = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.artmap_pen.debug", InputConstants.Type.KEYBOARD, InputConstants.KEY_F9, category));
         flipY = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.artmap_pen.flip_y", InputConstants.Type.KEYBOARD, InputConstants.KEY_F10, category));
+        HudElementRegistry.attachElementBefore(VanillaHudElements.HOTBAR,
+                Identifier.fromNamespaceAndPath("artmap_pen", "display_canvas"),
+                (graphics, delta) -> renderDisplay(graphics));
+        HudElementRegistry.replaceElement(VanillaHudElements.CROSSHAIR, original -> (graphics, delta) -> {
+            if (!displayVisible(Minecraft.getInstance())) original.extractRenderState(graphics, delta);
+        });
+        HudElementRegistry.attachElementAfter(VanillaHudElements.OVERLAY_MESSAGE,
+                Identifier.fromNamespaceAndPath("artmap_pen", "hints"), (graphics, delta) -> {
+                    if (config.hintLocation == PenConfig.HintLocation.HOTBAR) hints.render(Minecraft.getInstance(), graphics);
+                    else hints.clear();
+                });
         ClientTickEvents.START_CLIENT_TICK.register(this::onTick);
         ClientLifecycleEvents.CLIENT_STOPPING.register(mc -> {
             painting = false;
             releaseClick(mc);
             if (pen != null) pen.close();
         });
-        LOGGER.info("ArtMap Pen Absolute initialized; Wintab library loaded: {}", penAvailable);
+        LOGGER.info("ArtMap Pen Absolute initialized");
     }
 
     /** Referenced by SDL mouse mixin, called on client thread only. */
@@ -89,75 +120,96 @@ public final class ArtMapPenClient implements ClientModInitializer {
         return mc.player != null && mc.gui.screen() == null && mc.isWindowActive();
     }
 
+    /** Keep mouse look suppressed even when the player opts into left clicks. */
+    public static boolean captureMouseButton(int button) {
+        return captureMouse()
+                && !(button == InputConstants.MOUSE_BUTTON_LEFT && INSTANCE.config.allowMouseLeftClick);
+    }
+
     private void onTick(Minecraft mc) {
-        if (calibratedLevel != null && calibratedLevel != mc.level) {
-            if (painting) stop(mc, "Мир изменился: нужна новая калибровка");
-            calibration = null;
-            calibratedLevel = null;
-            referenceEye = null;
+        if (currentLevel != mc.level) {
+            hints.clear();
+            if (painting) stop(mc, "world_changed");
+            currentLevel = mc.level;
+            currentWorld = worldKey(mc);
             nextCorner = 0;
+            restoreCalibration();
         }
         while (calibrate.consumeClick()) captureCorner(mc);
         while (toggle.consumeClick()) toggle(mc);
+        while (toggleDisplay.consumeClick()) toggleDisplay(mc);
         while (status.consumeClick()) showStatus(mc);
         while (flipY.consumeClick()) {
             config.flipY = !config.flipY;
+            display.resetTrace();
             config.save();
-            message(mc, "Инверсия Y: " + (config.flipY ? "ВКЛ" : "ВЫКЛ"));
+            hint(mc, "flip_y", onOff(config.flipY));
         }
         if (!painting) return;
         if (mc.player == null || mc.level == null || calibration == null) {
-            stop(mc, "Мир/калибровка недоступны");
+            stop(mc, "missing_canvas");
             return;
         }
-        if (referenceEye != null && mc.player.getEyePosition().distanceTo(referenceEye) > config.maxEyeMovementBlocks) {
-            stop(mc, "Игрок сместился: нужна новая калибровка F6 ×4");
-            calibration = null;
-            nextCorner = 0;
+        if (!atViewpoint(mc, referenceEye)) {
+            stop(mc, "viewpoint_lost", keyName(toggle));
             return;
         }
         // Do not interact with inventories, chat or other windows.
         if (mc.gui.screen() != null || !mc.isWindowActive() || pen == null
                 || (pen.isOpen() && !pen.isMinecraftFocused())) {
             releaseClick(mc);
+            display.resetTrace();
             if (pen != null) pen.close();
             return;
         }
-        WintabPen.Sample sample;
+        CanvasViewport view = config.displayCanvas ? viewport(mc) : null;
+        PenInput.Sample sample;
         try {
-            if (!pen.isOpen() && !pen.open()) {
-                stop(mc, "Не удалось возобновить WinTab: " + pen.error());
-                return;
+            if (!inputReady()) {
+                releaseClick(mc);
+                if (!openPen(mc)) {
+                    stop(mc, "input_open_failed", inputName(), pen.error());
+                    return;
+                }
             }
-            sample = pen.poll(config.tipButtonMask, config.pressureThreshold);
+            if (view != null && !display.hasMapFrame() && mc.player.tickCount % 10 == 0) {
+                display.findMap(mc, referenceEye, calibration);
+            }
+            sample = pen.poll(config.tipButtonMask, config.pressureThreshold,
+                    view == null || !config.showTrail ? null : packet -> previewPacket(view, packet));
         } catch (Throwable e) {
-            LOGGER.warn("Wintab polling failed", e);
-            stop(mc, "Сбой чтения WinTab; проверь драйвер");
+            LOGGER.warn("Pen polling failed", e);
+            stop(mc, "input_interrupted");
             return;
         }
         if (sample == null) {
+            display.record(null, false);
             if (++ticksWithNoPackets == 100) {
-                message(mc, "Нет событий пера: проверь драйвер Wacom и Windows Ink / Wintab");
+                hint(mc, "no_packets", inputName());
             }
             releaseClick(mc);
             return;
         }
         ticksWithNoPackets = 0;
         lastSample = sample;
-        // A tap can finish before this tick. Aim at its contact point, not a later hover packet.
-        double x = sample.tappedDuringPoll() && !sample.touching() ? sample.tapX() : sample.x();
-        double y = sample.tappedDuringPoll() && !sample.touching() ? sample.tapY() : sample.y();
-        double u = config.flipX ? 1.0 - x : x;
-        double v = config.flipY ? 1.0 - y : y;
-        CanvasAim.Angle look = calibration.aim(u, v);
+        Point position = locate(view, sample.x(), sample.y());
+        Point tap = sample.tappedDuringPoll() ? locate(view, sample.tapX(), sample.tapY()) : null;
+        boolean touching = sample.touching() && position != null;
+        // Aim at a short tap even when the tip moved before the tick.
+        Point aim = !touching && tap != null ? tap : position;
+        if (aim == null) {
+            releaseClick(mc);
+            return;
+        }
+        CanvasAim.Angle look = calibration.aim(aim.u(), aim.v());
         // Preserve the nearest yaw revolution so render interpolation does not spin 360°.
         float yaw = mc.player.getYRot() + Mth.wrapDegrees(look.yaw() - mc.player.getYRot());
         mc.player.setYRot(yaw);
         mc.player.setXRot(look.pitch());
         mc.player.setYHeadRot(yaw);
-        boolean side1Now = sample.armed() && config.sideButton1Mask != 0
+        boolean side1Now = position != null && sample.armed() && config.sideButton1Mask != 0
                 && (sample.buttons() & config.sideButton1Mask) != 0;
-        boolean side2Now = sample.armed() && config.sideButton2Mask != 0
+        boolean side2Now = position != null && sample.armed() && config.sideButton2Mask != 0
                 && (sample.buttons() & config.sideButton2Mask) != 0;
         if (side1Now && !side1PreviouslyDown) useSideButton(mc, config.sideButton1);
         if (side2Now && !side2PreviouslyDown) useSideButton(mc, config.sideButton2);
@@ -166,9 +218,49 @@ public final class ArtMapPenClient implements ClientModInitializer {
         KeyMapping key = drawKey(mc);
         // Initial click is the vanilla item-use/attack key, not a custom server packet.
         // Detect short taps that start and finish inside a single 20 Hz tick.
-        if (sample.tappedDuringPoll()) KeyMapping.click(KeyMappingHelper.getBoundKeyOf(key));
-        key.setDown(sample.touching());
-        pressedByPen = sample.touching();
+        if (tap != null) KeyMapping.click(KeyMappingHelper.getBoundKeyOf(key));
+        setTipDown(mc, touching);
+    }
+
+    private Point locate(CanvasViewport view, double x, double y) {
+        boolean wintab = config.effectiveInputMode() == PenConfig.InputMode.WINTAB;
+        double u = wintab && config.flipX ? 1.0 - x : x;
+        double v = wintab && config.flipY ? 1.0 - y : y;
+        return view == null ? new Point(u, v) : view.locate(u, v);
+    }
+
+    private static CanvasViewport viewport(Minecraft mc) {
+        return CanvasViewport.fit(mc.getWindow().getGuiScaledWidth(), mc.getWindow().getGuiScaledHeight());
+    }
+
+    private void previewPacket(CanvasViewport view, PenInput.Sample packet) {
+        if (packet == null) display.record(null, false);
+        else display.record(locate(view, packet.x(), packet.y()), packet.touching());
+    }
+
+    private boolean displayVisible(Minecraft mc) {
+        return painting && config.displayCanvas && inputReady()
+                && mc.player != null && mc.level == currentLevel && mc.gui.screen() == null && mc.isWindowActive();
+    }
+
+    private void renderDisplay(GuiGraphicsExtractor graphics) {
+        Minecraft mc = Minecraft.getInstance();
+        if (!displayVisible(mc)) return;
+        CanvasViewport view = viewport(mc);
+        PenInput.Sample sample;
+        try {
+            if (!pen.isMinecraftFocused()) return;
+            sample = pen.preview(config.tipButtonMask, config.pressureThreshold,
+                    config.showTrail ? packet -> previewPacket(view, packet) : null);
+        } catch (Throwable e) {
+            LOGGER.warn("Pen polling for the display failed", e);
+            stop(mc, "input_interrupted");
+            return;
+        }
+        if (sample == null) display.record(null, false);
+        Point cursor = sample == null ? null : locate(null, sample.x(), sample.y());
+        boolean onCanvas = cursor != null && view.locate(cursor.u(), cursor.v()) != null;
+        display.render(mc, graphics, view, cursor, onCanvas && sample.touching(), config);
     }
 
     private void useSideButton(Minecraft mc, PenConfig.SideAction action) {
@@ -183,94 +275,212 @@ public final class ArtMapPenClient implements ClientModInitializer {
     }
 
     private void releaseClick(Minecraft mc) {
-        if (pressedByPen) drawKey(mc).setDown(false);
-        pressedByPen = false;
+        setTipDown(mc, false);
         side1PreviouslyDown = false;
         side2PreviouslyDown = false;
     }
 
+    private void setTipDown(Minecraft mc, boolean down) {
+        if (down) {
+            drawKey(mc).setDown(true);
+        } else if (pressedByPen) {
+            KeyMapping key = drawKey(mc);
+            boolean leftHeld = (!config.cancelPhysicalMouseInput || config.allowMouseLeftClick)
+                    && mc.gui.screen() == null && mc.isWindowActive() && mc.mouseHandler.isLeftPressed()
+                    && key.matches(InputConstants.Type.MOUSE.getOrCreate(InputConstants.MOUSE_BUTTON_LEFT));
+            key.setDown(leftHeld);
+        }
+        pressedByPen = down;
+    }
+
     private void captureCorner(Minecraft mc) {
         if (mc.player == null || mc.gui.screen() != null || !mc.isWindowActive()) return;
-        if (painting) stop(mc, "Для калибровки перо временно выключено");
-        if (nextCorner == 0) {
-            measured = new CanvasAim.Angle[4];
-            calibration = null;
-            referenceEye = mc.player.getEyePosition();
-            calibratedLevel = mc.level;
+        if (currentWorld == null) {
+            hint(mc, "unknown_world");
+            return;
         }
-        if (referenceEye.distanceTo(mc.player.getEyePosition()) > config.maxEyeMovementBlocks) {
+        if (painting) stopPen(mc);
+        if (nextCorner == 0) measuredEye = mc.player.getEyePosition();
+        if (!atViewpoint(mc, measuredEye)) {
             nextCorner = 0;
-            message(mc, "Ты сменил положение! Начни калибровку заново с левого верхнего угла.");
+            hint(mc, "calibration_moved", keyName(calibrate));
             return;
         }
         measured[nextCorner] = new CanvasAim.Angle(mc.player.getYRot(), mc.player.getXRot());
         int stored = nextCorner++;
         if (nextCorner < 4) {
-            message(mc, "Угол " + (stored + 1) + "/4 записан. Наведи прицел на "
-                    + CORNERS[nextCorner] + " угол холста и нажми F6.");
+            hint(mc, "calibration_next", stored + 1, hintText("corner." + CORNERS[nextCorner]), keyName(calibrate));
             return;
         }
+        nextCorner = 0;
         try {
             calibration = CanvasAim.fromCorners(measured);
-            message(mc, "4/4: калибровка готова! Поднеси перо и нажми F8.");
         } catch (IllegalArgumentException ex) {
-            calibration = null;
-            message(mc, "Некорректные углы: " + ex.getMessage() + ". Начни F6 заново.");
+            hint(mc, "calibration_invalid", keyName(calibrate));
+            return;
         }
-        nextCorner = 0;
+        referenceEye = measuredEye;
+        config.calibration = new PenConfig.SavedCalibration(currentWorld,
+                referenceEye.x, referenceEye.y, referenceEye.z, measured.clone());
+        hint(mc, config.save() ? "calibration_saved" : "calibration_unsaved", keyName(toggle));
+    }
+
+    private static String worldKey(Minecraft mc) {
+        if (mc.level == null) return null;
+        String dimension = mc.level.dimension().identifier().toString();
+        IntegratedServer localServer = mc.getSingleplayerServer();
+        if (localServer != null) {
+            return "local/" + localServer.getWorldPath(LevelResource.ROOT).normalize().getFileName() + "/" + dimension;
+        }
+        ServerData server = mc.getCurrentServer();
+        if (server != null) return "server/" + server.ip + "/" + dimension;
+        var connection = mc.getConnection();
+        return connection == null ? null : "server/" + connection.getConnection().getRemoteAddress() + "/" + dimension;
+    }
+
+    private void restoreCalibration() {
+        calibration = null;
+        referenceEye = null;
+        PenConfig.SavedCalibration saved = config.calibration;
+        if (currentWorld == null || saved == null || !currentWorld.equals(saved.world())) return;
+        try {
+            calibration = saved.restoreAim();
+            referenceEye = new Vec3(saved.eyeX(), saved.eyeY(), saved.eyeZ());
+        } catch (IllegalArgumentException ex) {
+            LOGGER.warn("Could not restore the saved canvas calibration", ex);
+        }
+    }
+
+    private boolean atViewpoint(Minecraft mc, Vec3 eye) {
+        return mc.player.getEyePosition().distanceToSqr(eye)
+                <= config.maxEyeMovementBlocks * config.maxEyeMovementBlocks;
+    }
+
+    private boolean requestsFullArea() {
+        return config.effectiveInputMode() == PenConfig.InputMode.WINTAB && config.displayCanvas && config.fullTabletArea;
+    }
+
+    private boolean inputReady() {
+        return pen != null && activeInputMode == config.effectiveInputMode() && pen.isOpenFor(requestsFullArea());
+    }
+
+    private boolean openPen(Minecraft mc) {
+        PenConfig.InputMode mode = config.effectiveInputMode();
+        if (pen == null || activeInputMode != mode) {
+            if (pen != null) pen.close();
+            pen = switch (mode) {
+                case WINTAB -> new WintabPen();
+                case WINDOWS_INK, MACOS -> new SdlPen(mc.getWindow().handle(),
+                        () -> mc.mouseHandler.isMouseGrabbed() && mc.gui.screen() == null);
+            };
+            activeInputMode = mode;
+        }
+        if (!pen.open(requestsFullArea())) return false;
+        lastSample = null;
+        ticksWithNoPackets = 0;
+        display.close();
+        if (config.displayCanvas) display.findMap(mc, referenceEye, calibration);
+        return true;
+    }
+
+    private void toggleDisplay(Minecraft mc) {
+        if (mc.player == null || mc.gui.screen() != null || !mc.isWindowActive()) return;
+        boolean enable = !painting || !config.displayCanvas;
+        boolean saved = true;
+        if (config.displayCanvas != enable) {
+            config.displayCanvas = enable;
+            saved = config.save();
+        }
+        if (!painting) {
+            toggle(mc);
+            if (!saved) hint(mc, "display_unsaved");
+            return;
+        }
+        releaseClick(mc);
+        pen.close();
+        hint(mc, saved ? (enable ? "display_shown" : "display_hidden") : "display_unsaved");
     }
 
     private void toggle(Minecraft mc) {
         if (painting) {
-            stop(mc, "Режим пера выключен");
+            stop(mc, "pen_off");
             return;
         }
         if (mc.player == null || mc.gui.screen() != null || !mc.isWindowActive()) return;
         if (calibration == null) {
-            message(mc, "Сначала откалибруй 4 угла: F6 (левый верхний, правый верхний, правый нижний, левый нижний)");
+            hint(mc, "calibration_required", keyName(calibrate));
             return;
         }
-        if (!penAvailable || pen == null) {
-            message(mc, "WinTab недоступен: нужны Windows и официальный драйвер Wacom");
+        if (!atViewpoint(mc, referenceEye)) {
+            hint(mc, "wrong_viewpoint", keyName(toggle), keyName(calibrate));
             return;
         }
         try {
-            if (!pen.open()) {
-                message(mc, "Нельзя открыть WinTab: " + pen.error());
+            if (!openPen(mc)) {
+                hint(mc, "input_open_failed", inputName(), pen.error());
                 return;
             }
-            lastSample = null;
-            ticksWithNoPackets = 0;
+            nextCorner = 0;
             painting = true;
             mc.options.keyAttack.setDown(false);
             mc.options.keyUse.setDown(false);
-            message(mc, "Перо ВКЛ: подними наконечник перед рисованием. F8 выключить, F9 диагностика.");
+            hint(mc, "pen_ready", keyName(toggleDisplay), keyName(toggle), keyName(status));
         } catch (Throwable ex) {
-            pen.close();
+            if (pen != null) pen.close();
             LOGGER.warn("Cannot open tablet", ex);
-            message(mc, "Ошибка WinTab: " + ex.getClass().getSimpleName());
+            hint(mc, "input_unavailable", inputName());
         }
     }
 
-    private void stop(Minecraft mc, String reason) {
+    private void stop(Minecraft mc, String reason, Object... args) {
+        stopPen(mc);
+        hint(mc, reason, args);
+    }
+
+    private void stopPen(Minecraft mc) {
         painting = false;
+        display.close();
         releaseClick(mc);
         if (pen != null) pen.close();
-        message(mc, reason);
     }
 
     private void showStatus(Minecraft mc) {
-        String stage = calibration == null ? "нет" : "готова";
-        String coords = lastSample == null ? "нет пакетов" : String.format(Locale.ROOT,
-                "x=%.3f y=%.3f pressure=%d buttons=0x%X tip=%s",
+        Component coords = lastSample == null ? hintText("awaiting_pen") : Component.literal(String.format(Locale.ROOT,
+                "x=%.3f  y=%.3f  pressure=%d  buttons=0x%X  tip=%s",
                 lastSample.x(), lastSample.y(), lastSample.pressure(),
-                lastSample.buttons(), lastSample.touching());
+                lastSample.buttons(), lastSample.touching()));
         String packets = pen == null ? "-" : String.valueOf(pen.totalPackets());
-        message(mc, "Перо=" + (painting ? "ON" : "OFF")
-                + ", калибровка=" + stage + ", WinTab пакеты=" + packets + ", " + coords);
+        Component action = Component.translatable("artmap_pen.config.action."
+                + (config.drawButton == PenConfig.DrawButton.LEFT ? "left" : "right"));
+        Component area = pen != null && pen.isOpen()
+                ? hintText(pen.fullAreaAccepted() ? "area_full" : "area_driver") : Component.literal("—");
+        hint(mc, "diagnostics", onOff(painting), onOff(config.displayCanvas),
+                hintText(calibration == null ? "calibration_missing" : "calibration_ready"), action,
+                keyName(drawKey(mc)), inputName(), area, packets, coords);
     }
 
-    private static void message(Minecraft mc, String text) {
-        if (mc.player != null) mc.gui.hud.getChat().addClientSystemMessage(Component.literal("[ArtMapPen] " + text));
+    private String inputName() {
+        return switch (config.effectiveInputMode()) {
+            case WINTAB -> "WinTab";
+            case WINDOWS_INK -> "Windows Ink";
+            case MACOS -> "macOS (Cocoa)";
+        };
+    }
+
+    private static Component keyName(KeyMapping mapping) {
+        return mapping.isUnbound() ? hintText("unbound", Component.translatable(mapping.getName()))
+                : mapping.getTranslatedKeyMessage();
+    }
+
+    private static Component onOff(boolean enabled) {
+        return hintText(enabled ? "on" : "off");
+    }
+
+    private static Component hintText(String key, Object... args) {
+        return Component.translatable("artmap_pen.hint." + key, args);
+    }
+
+    private void hint(Minecraft mc, String key, Object... args) {
+        hints.show(mc, config.hintLocation, hintText(key, args));
     }
 }

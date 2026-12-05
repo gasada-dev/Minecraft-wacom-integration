@@ -3,20 +3,37 @@
   "id": "artmap_pen",
   "version": "${version}",
   "name": "ArtMap Pen Absolute",
-  "description": "Experimental Windows Wintab absolute pen-to-ArtMap view calibration; client-only.",
-  "authors": ["Community prototype"],
+  "description": "Draw on ArtMap canvases in Minecraft with a pen tablet or pen display.",
+  "authors": ["gasada", "Nodelll"],
+  "icon": "assets/artmap_pen/icon.png",
   "contact": {
     "sources": "https://github.com/gasada-dev/Minecraft-wacom-integration",
     "issues": "https://github.com/gasada-dev/Minecraft-wacom-integration/issues"
   },
   "license": "MIT",
   "environment": "client",
-  "entrypoints": { "client": ["dev.artmap.pen.ArtMapPenClient"] },
+  "entrypoints": {
+    "client": ["dev.artmap.pen.ArtMapPenClient"],
+    "modmenu": ["dev.artmap.pen.PenModMenu"]
+  },
   "mixins": ["artmap_pen.mixins.json"],
   "depends": {
     "minecraft": "26.3",
     "java": ">=25",
     "fabricloader": ">=0.20.1",
-    "fabric-api": "*"
+    "fabric-api": "*",
+    "yet_another_config_lib_v3": ">=3.9.7"
+  },
+  "suggests": {
+    "modmenu": ">=21.0.0"
+  },
+  "custom": {
+    "modmenu": {
+      "links": {
+        "artmap_pen.modmenu.guide": "https://github.com/gasada-dev/Minecraft-wacom-integration#readme",
+        "artmap_pen.modmenu.releases": "https://github.com/gasada-dev/Minecraft-wacom-integration/releases"
+      },
+      "update_checker": true
+    }
   }
 }

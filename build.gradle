@@ -10,12 +10,26 @@ base { archivesName = project.archives_base_name }
 repositories {
     mavenCentral()
     maven { url = 'https://maven.fabricmc.net/' }
+    maven {
+        url = 'https://maven.terraformersmc.com/releases/'
+        content { includeModule('com.terraformersmc', 'modmenu') }
+    }
+    maven {
+        url = 'https://maven.isxander.dev/releases/'
+        content { includeModule('dev.isxander', 'yet-another-config-lib') }
+    }
 }
 
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+    // Mod Menu is optional and installed separately.
+    implementation("com.terraformersmc:modmenu:${project.modmenu_version}") { transitive = false }
+
+    // Bundle the published YACL mod with the dependencies it already contains.
+    implementation("dev.isxander:yet-another-config-lib:${project.yacl_version}") { transitive = false }
+    include("dev.isxander:yet-another-config-lib:${project.yacl_version}") { transitive = false }
 
     // JNA is packaged inside the Fabric JAR as a nested dependency.
     implementation "net.java.dev.jna:jna:${project.jna_version}"
@@ -34,7 +48,9 @@ tasks.withType(JavaCompile).configureEach {
 
 processResources {
     inputs.property 'version', project.version
+    inputs.property 'yaclVersion', project.yacl_version
     filesMatching('fabric.mod.json') { expand(version: project.version) }
+    filesMatching('META-INF/licenses/yacl/NOTICE') { expand(yaclVersion: project.yacl_version) }
 }
 
 // This standalone test uses no JUnit. Run it on every 'check'/'build' before publishing.
@@ -75,11 +91,20 @@ tasks.register('verifyModJar') {
     dependsOn tasks.named('jar')
     doLast {
         def jarFile = tasks.named('jar').get().archiveFile.get().asFile
+        def yaclPath = "META-INF/jars/yet-another-config-lib-${project.yacl_version}.jar"
         new java.util.zip.ZipFile(jarFile).withCloseable { zip ->
             ['fabric.mod.json', 'artmap_pen.mixins.json',
              'dev/artmap/pen/ArtMapPenClient.class',
+             'dev/artmap/pen/DisplayCanvasHud.class',
+             'dev/artmap/pen/PenHints.class',
+             'dev/artmap/pen/input/SdlPen.class',
+             'dev/artmap/pen/PenModMenu.class', 'dev/artmap/pen/PenConfigScreen.class',
+             'dev/artmap/pen/PenKeyController.class',
+             'dev/artmap/pen/PenReleaseChecker.class', 'assets/artmap_pen/icon.png',
              'dev/artmap/pen/mixin/MouseHandlerMixin.class',
-             "META-INF/jars/jna-${project.jna_version}.jar"].each { entry ->
+             "META-INF/jars/jna-${project.jna_version}.jar", yaclPath,
+             'META-INF/licenses/yacl/NOTICE', 'META-INF/licenses/yacl/COPYING',
+             'META-INF/licenses/yacl/COPYING.LESSER'].each { entry ->
                 if (zip.getEntry(entry) == null) throw new GradleException("Missing JAR entry: $entry")
             }
             def metadata = new groovy.json.JsonSlurper().parse(zip.getInputStream(zip.getEntry('fabric.mod.json')))
@@ -88,6 +113,24 @@ tasks.register('verifyModJar') {
                 throw new GradleException('Incorrect Fabric metadata')
             if (!metadata.jars.any { it.file == "META-INF/jars/jna-${project.jna_version}.jar" })
                 throw new GradleException('JNA must be declared as a nested Fabric dependency')
+            if (!metadata.jars.any { it.file == yaclPath } || !metadata.depends.yet_another_config_lib_v3)
+                throw new GradleException('YACL must be declared as a nested Fabric dependency')
+            if (metadata.entrypoints.modmenu != ['dev.artmap.pen.PenModMenu'])
+                throw new GradleException('Missing Mod Menu settings entrypoint')
+            if (metadata.authors != ['gasada', 'Nodelll'] || zip.getEntry(metadata.icon) == null)
+                throw new GradleException('Incorrect Mod Menu authors or icon')
+            ['en_us', 'ru_ru'].each { locale ->
+                def entry = zip.getEntry("assets/artmap_pen/lang/${locale}.json")
+                if (entry == null) throw new GradleException("Missing ${locale} language")
+                def language = new groovy.json.JsonSlurper().parse(zip.getInputStream(entry))
+                ['name', 'summary', 'description'].each { field ->
+                    if (!language["modmenu.${field}Translation.artmap_pen"])
+                        throw new GradleException("Missing Mod Menu ${field} in ${locale}")
+                }
+                if (!metadata.custom.modmenu.links.keySet().every { language[it] }) {
+                    throw new GradleException("Missing Mod Menu link labels in ${locale}")
+                }
+            }
         }
         logger.lifecycle("Verified distributable: ${jarFile.name}")
     }
